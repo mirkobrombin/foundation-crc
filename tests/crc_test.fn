@@ -1,0 +1,101 @@
+package crc
+
+import octets
+import std.fs
+
+fn algorithm(index i32) Algorithm {
+    if index == 0 return CRC32()
+    if index == 1 return CRC32C()
+    if index == 2 return BZIP2()
+    if index == 3 return ARC()
+    if index == 4 return Modbus()
+    if index == 5 return XMODEM()
+    algorithmAfter(index)
+}
+
+fn algorithmAfter(index i32) Algorithm {
+    if index == 6 return X25()
+    if index == 7 return CCITT()
+    if index == 8 return SMBus()
+    if index == 9 return OneWire()
+    if index == 10 return XZ()
+    if index == 11 return ECMA()
+    unnamed(index)
+}
+
+fn unnamed(index i32) Algorithm {
+    if index == 12 {
+        return Algorithm { Width = 24 Poly = 0x864CFB Init = 0xB704CE }
+    }
+    Algorithm { Width = 15 Poly = 0x4599 }
+}
+
+fn sample(size usize) octets.Octets {
+    var out = octets.New()
+    var at u64 = 0
+    while out.Len() < size {
+        out.Push(at * 131 + 7)
+        at += 1
+    }
+    out
+}
+
+test "checks are those of the definition" {
+    const file = fs.ReadBytesSync("testdata/checks.txt", 1048576) else {
+        panic("cannot read the checks")
+    }
+    const all = octets.FromBytes(file)
+    var line usize = 0
+    while line < 23 {
+        var size = line
+        if line > 19 {
+            size = 255
+        }
+        if line == 21 {
+            size = 256
+        }
+        if line == 22 {
+            size = 1000
+        }
+        const data = sample(size)
+        var index = 0
+        var place usize = 0
+        while index < 15 {
+            const start = line * 255 + place * 17
+            place += 1
+            const digits = all.Part(start, start + 16).Text() else {
+                panic("text")
+            }
+            const want = octets.FromHex(digits) else {
+                panic("hex")
+            }
+            var got = Adler32(1, data)
+            if index < 14 {
+                got = Sum(data, algorithm(index))
+            }
+            expect(got == want.Big(0, 8))
+            index += 1
+        }
+        line += 1
+    }
+}
+
+test "the catalogue has the same checks" {
+    // What the catalogue lists for the text `123456789`.
+    const wants [12]u64 = [
+        0xCBF43926, 0xE3069283, 0xFC891918, 0xBB3D, 0x4B37, 0x31C3, 0x906E,
+        0x29B1, 0xF4, 0xA1, 0x995DC9BBDF1939FA, 0x6C40DF5F0B497347
+    ]
+    var index = 0
+    for want in wants {
+        var hash = New(algorithm(index))
+        hash.WriteText("1234")
+        // Asking in between changes nothing.
+        discard hash.Sum()
+        hash.WriteText("56789")
+        expect(hash.Sum() == want)
+        index += 1
+    }
+    const first = Adler32(1, octets.FromText("Wiki"))
+    expect(Adler32(first, octets.FromText("pedia")) == 0x11E60398)
+}

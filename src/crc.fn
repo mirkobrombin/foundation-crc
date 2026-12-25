@@ -1,0 +1,246 @@
+package crc
+
+import octets
+import std.bytes
+import vec
+
+// Describes a cyclic redundancy check, with the names that the catalogue of
+// Greg Cook gives its parts.
+struct Algorithm {
+    // Holds how many bits the check has, from 8 to 64.
+    Width u64
+    // Holds the polynomial without its highest bit.
+    Poly u64
+    // Holds what the register starts with.
+    Init u64 = 0
+    // Tells whether the lowest bit of each byte comes first. The check is
+    // turned around too then.
+    Reflected bool = false
+    // Holds what the check is combined with at the end.
+    XorOut u64 = 0
+}
+
+// Returns the check of zip, gzip, PNG and Ethernet.
+fn CRC32() Algorithm {
+    Algorithm {
+        Width = 32
+        Poly = 0x04C11DB7
+        Init = 0xFFFFFFFF
+        Reflected = true
+        XorOut = 0xFFFFFFFF
+    }
+}
+
+// Returns the check of iSCSI, ext4 and many databases, after Castagnoli.
+fn CRC32C() Algorithm {
+    Algorithm {
+        Width = 32
+        Poly = 0x1EDC6F41
+        Init = 0xFFFFFFFF
+        Reflected = true
+        XorOut = 0xFFFFFFFF
+    }
+}
+
+// Returns the check of bzip2.
+fn BZIP2() Algorithm {
+    Algorithm {
+        Width = 32
+        Poly = 0x04C11DB7
+        Init = 0xFFFFFFFF
+        XorOut = 0xFFFFFFFF
+    }
+}
+
+// Returns the check of ARC and LHA files, which is often just called CRC-16.
+fn ARC() Algorithm {
+    Algorithm { Width = 16 Poly = 0x8005 Reflected = true }
+}
+
+// Returns the check of Modbus.
+fn Modbus() Algorithm {
+    Algorithm { Width = 16 Poly = 0x8005 Init = 0xFFFF Reflected = true }
+}
+
+// Returns the check of XMODEM and of Redis clusters.
+fn XMODEM() Algorithm {
+    Algorithm { Width = 16 Poly = 0x1021 }
+}
+
+// Returns the check of Bluetooth, PPP and X.25.
+fn X25() Algorithm {
+    Algorithm {
+        Width = 16
+        Poly = 0x1021
+        Init = 0xFFFF
+        Reflected = true
+        XorOut = 0xFFFF
+    }
+}
+
+// Returns the check that much hardware calls CRC-16/CCITT, which starts with
+// all ones.
+fn CCITT() Algorithm {
+    Algorithm { Width = 16 Poly = 0x1021 Init = 0xFFFF }
+}
+
+// Returns the check of SMBus.
+fn SMBus() Algorithm {
+    Algorithm { Width = 8 Poly = 0x07 }
+}
+
+// Returns the check of 1-Wire devices.
+fn OneWire() Algorithm {
+    Algorithm { Width = 8 Poly = 0x31 Reflected = true }
+}
+
+// Returns the check of xz files.
+fn XZ() Algorithm {
+    Algorithm {
+        Width = 64
+        Poly = 0x42F0E1EBA9EA3693
+        Init = 0xFFFFFFFFFFFFFFFF
+        Reflected = true
+        XorOut = 0xFFFFFFFFFFFFFFFF
+    }
+}
+
+// Returns the check of tape cartridges, ECMA-182.
+fn ECMA() Algorithm {
+    Algorithm { Width = 64 Poly = 0x42F0E1EBA9EA3693 }
+}
+
+// The check of data that comes in parts.
+struct Hash {
+    algorithm Algorithm
+    table vec.Words
+    // Holds the register, turned around for a reflected check and moved to
+    // the highest bits for the others.
+    state u64
+
+    // Adds a part of the data.
+    fn Write(&self, part octets.Octets) void {
+        const size = part.Len()
+        var state = self.state
+        var at usize = 0
+        if self.algorithm.Reflected {
+            while at < size {
+                const place = usize.From((state ^ part.At(at)) & 255)
+                state = self.table.At(place) ^ (state >> 8)
+                at += 1
+            }
+        } else {
+            while at < size {
+                const place = usize.From((state >> 56) ^ part.At(at))
+                state = self.table.At(place) ^
+                    ((state & 0x00FFFFFFFFFFFFFF) << 8)
+                at += 1
+            }
+        }
+        self.state = state
+    }
+
+    // Adds bytes of the standard library.
+    fn WriteBytes(&self, part bytes.Bytes) void {
+        self.Write(octets.FromBytes(part))
+    }
+
+    // Adds a text.
+    fn WriteText(&self, part String) void {
+        self.Write(octets.FromText(part))
+    }
+
+    // Returns the check of all parts so far. More may follow.
+    fn Sum(self) u64 {
+        if self.algorithm.Reflected return self.state ^ self.algorithm.XorOut
+        const all u64 = 64
+        (self.state >> (all - self.algorithm.Width)) ^ self.algorithm.XorOut
+    }
+}
+
+// Turns the order of the lowest bits around.
+fn turned(value u64, bits u64) u64 {
+    var out u64 = 0
+    var rest = value
+    var left = bits
+    while left > 0 {
+        out = ((out & 0x7FFFFFFFFFFFFFFF) << 1) | (rest & 1)
+        rest = rest >> 1
+        left -= 1
+    }
+    out
+}
+
+// Shifts a number to the left and drops what leaves the 64 bits.
+fn raised(value u64, by u64) u64 {
+    if by == 0 return value
+    const all u64 = 0xFFFFFFFFFFFFFFFF
+    (value & (all >> by)) << by
+}
+
+// Starts a check. The width must be from 8 to 64. Making the table takes some
+// time, so keep one hash for many small parts where that is possible.
+fn New(algorithm Algorithm) Hash {
+    const width = algorithm.Width
+    if width < 8 || width > 64 {
+        panic("a check has from 8 to 64 bits")
+    }
+    const all u64 = 64
+    const top = all - width
+    var table = vec.NewWords()
+    var state = raised(algorithm.Init, top)
+    var poly = raised(algorithm.Poly, top)
+    if algorithm.Reflected {
+        state = turned(algorithm.Init, width)
+        poly = turned(algorithm.Poly, width)
+    }
+    var byte u64 = 0
+    while byte < 256 {
+        table.Push(entry(byte, poly, algorithm.Reflected))
+        byte += 1
+    }
+    Hash { algorithm = algorithm table = table state = state }
+}
+
+fn entry(byte u64, poly u64, reflected bool) u64 {
+    var out = byte if reflected else byte << 56
+    var left = 8
+    while left > 0 {
+        if reflected {
+            const low = (out & 1) == 1
+            out = out >> 1
+            if low {
+                out = out ^ poly
+            }
+        } else {
+            const high = out >> 63 == 1
+            out = raised(out, 1)
+            if high {
+                out = out ^ poly
+            }
+        }
+        left -= 1
+    }
+    out
+}
+
+// Returns the check of some bytes.
+fn Sum(data octets.Octets, algorithm Algorithm) u64 {
+    var hash = New(algorithm)
+    hash.Write(data)
+    hash.Sum()
+}
+
+// Returns the Adler-32 checksum of some bytes, which zlib uses. For data that
+// comes in parts give the checksum of those before, and 1 for the first.
+fn Adler32(before u64, part octets.Octets) u64 {
+    var low = before & 0xFFFF
+    var high = (before >> 16) & 0xFFFF
+    var at usize = 0
+    while at < part.Len() {
+        low = (low + part.At(at)) % 65521
+        high = (high + low) % 65521
+        at += 1
+    }
+    (high << 16) | low
+}
